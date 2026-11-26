@@ -27,6 +27,7 @@ jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3.27"
+jsonschema = { version = "0.63", default-features = false }
 
 [features]
 default = []
