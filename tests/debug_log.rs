@@ -8,6 +8,13 @@ use std::process::{Command, Stdio};
 fn debug_log_lines_carry_millisecond_timestamps() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("mcp.log");
+    // This format sorts as text in time order.
+    let utc_now = || {
+        jiff::Timestamp::now()
+            .strftime("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string()
+    };
+    let before = utc_now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_json-mcp-server"))
         .env("MCP_DEBUG_LOG", &log)
         .stdin(Stdio::piped())
@@ -21,6 +28,7 @@ fn debug_log_lines_carry_millisecond_timestamps() {
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
         .unwrap();
     assert!(child.wait().unwrap().success());
+    let after = utc_now();
 
     let text = std::fs::read_to_string(&log).unwrap();
     let lines: Vec<&str> = text.lines().collect();
@@ -34,5 +42,10 @@ fn debug_log_lines_carry_millisecond_timestamps() {
             .collect();
         assert_eq!(shape, "[dddd-dd-dd dd:dd:dd.ddd] ", "{line}");
         assert!(line[26..].starts_with(direction), "{line}");
+        let stamp = &line[1..24];
+        assert!(
+            *before <= *stamp && *stamp <= *after,
+            "{stamp} is not UTC between {before} and {after}"
+        );
     }
 }
