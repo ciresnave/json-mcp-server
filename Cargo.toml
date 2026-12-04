@@ -23,7 +23,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 jsonpath-rust = "1.0.13"
 async-trait = "0.1.92"
 tracing = "0.1.44"
-chrono = { version = "0.4.45", features = ["serde"] }
+jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3.27"
