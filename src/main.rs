@@ -53,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
 
                 // Log incoming request
                 if let Some(ref mut log) = debug_log {
-                    let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
+                    let timestamp = jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
                     let _ = writeln!(log, "[{}] INCOMING: {}", timestamp, input);
                     let _ = log.flush();
                 }
@@ -63,7 +63,8 @@ async fn main() -> anyhow::Result<()> {
                     Ok(response) => {
                         // Log outgoing response
                         if let Some(ref mut log) = debug_log {
-                            let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
+                            let timestamp =
+                                jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
                             let _ = writeln!(log, "[{}] OUTGOING: {}", timestamp, response);
                             let _ = log.flush();
                         }
@@ -82,7 +83,8 @@ async fn main() -> anyhow::Result<()> {
 
                         // Log outgoing error response
                         if let Some(ref mut log) = debug_log {
-                            let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
+                            let timestamp =
+                                jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
                             let _ =
                                 writeln!(log, "[{}] ERROR_OUTGOING: {}", timestamp, response_str);
                             let _ = log.flush();

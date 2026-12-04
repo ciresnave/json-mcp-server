@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.10 - 2026-12-04 (allocated by pm-assist; dependency swap; not breaking)
+
+### Changed
+- `chrono` (unmaintained, RUSTSEC-2026-0543) replaced by `jiff` 1.1.0; the `deny.toml` ignore for it is removed. Debug-log timestamps keep their format (UTC, milliseconds), now covered by `tests/debug_log.rs`.
+
 ## 0.3.9 - 2026-11-26 (allocated by pm-assist; CI and docs only)
 
 ### Added
