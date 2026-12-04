@@ -90,6 +90,10 @@ jobs:
     - name: Build binary
       run: cargo build --locked --release
 
+    # The restored target/ cache can hold an older version's packages; the upload globs would ship them.
+    - name: Remove stale packages
+      run: rm -rf target/debian target/generate-rpm
+
     - name: Build .deb package
       run: cargo deb --no-build
 
