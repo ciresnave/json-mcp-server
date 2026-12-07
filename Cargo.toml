@@ -17,7 +17,7 @@ rust-version = "1.89"
 [dependencies]
 tokio = { version = "1.54", features = ["full"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 jsonpath-rust = "1.0.13"
@@ -27,7 +27,7 @@ jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3.27"
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 
 [features]
 default = []
