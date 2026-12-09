@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 - 2026-12-09 (allocated by pm-assist; **BREAKING**: new fields on `Tool` and `ToolResult`)
+
+### Changed
+- **BREAKING:** `mcp::protocol::Tool` gains `output_schema` and `mcp::protocol::ToolResult` gains `structured_content`; both are exhaustive public structs, so struct literals must add the field.
+- Dependencies: `serde_json` 1.0.157 (RUSTSEC-2026-0649/0650), `jsonschema` 0.64.1, `serde` 1.0.230.
+
+### Added
+- `outputSchema` on `json-read`, `json-write`, `json-query` and `json-validate`, with matching `structuredContent`; `ToolResult::success_structured`.
+
+### Fixed
+- Packaging: cached deb/rpm output is removed before packaging.
+
 ## 0.3.10 - 2026-12-04 (allocated by pm-assist; dependency swap; not breaking)
 
 ### Changed
