@@ -16,7 +16,7 @@ rust-version = "1.89"
 
 [dependencies]
 tokio = { version = "1.54", features = ["full"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
