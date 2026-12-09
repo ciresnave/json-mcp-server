@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::json_tools::path_stream;
 use crate::mcp::protocol::{Tool, ToolCall, ToolResult};
 use crate::mcp::server::ToolHandler;
 use async_trait::async_trait;
@@ -70,21 +71,25 @@ impl JsonQuery {
             .and_then(|v| v.as_str())
             .unwrap_or("json");
 
-        // Read the file
-        let content = fs::read_to_string(file_path)
-            .map_err(|e| anyhow::anyhow!("Failed to read file '{}': {}", file_path, e))?;
+        // A simple path is evaluated while parsing, keeping only what it matches. Everything
+        // else, including every error, goes through the full parse.
+        let results = match path_stream::query_file(file_path, query) {
+            Some(results) => results,
+            None => {
+                // Read the file
+                let content = fs::read_to_string(file_path)
+                    .map_err(|e| anyhow::anyhow!("Failed to read file '{}': {}", file_path, e))?;
 
-        // Parse JSON content
-        let json_value: Value = serde_json::from_str(&content)
-            .map_err(|e| anyhow::anyhow!("Failed to parse JSON: {}", e))?;
+                // Parse JSON content
+                let json_value: Value = serde_json::from_str(&content)
+                    .map_err(|e| anyhow::anyhow!("Failed to parse JSON: {}", e))?;
 
-        // Execute JSONPath query
-        let results = match json_value.query(query) {
-            Ok(values) => {
-                // Convert the results to JSON values
-                values.into_iter().cloned().collect::<Vec<Value>>()
+                // Execute JSONPath query
+                match json_value.query(query) {
+                    Ok(values) => values.into_iter().cloned().collect::<Vec<Value>>(),
+                    Err(e) => return Ok(ToolResult::error(format!("JSONPath query error: {}", e))),
+                }
             }
-            Err(e) => return Ok(ToolResult::error(format!("JSONPath query error: {}", e))),
         };
 
         // Format output based on requested format
