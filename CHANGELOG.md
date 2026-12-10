@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 - 2026-12-10 (allocated by pm-assist; not breaking)
+
+### Changed
+- `json-query` evaluates a simple path (`.name`, `['name']`, `[N]`, `.*`, `[*]`) while parsing and keeps only what it matches. The whole file is still validated and results are unchanged. Other paths (filters, slices, `..`, negative indexes, unions) parse the file whole as before.
+
 ## 0.4.0 - 2026-12-09 (allocated by pm-assist; **BREAKING**: new fields on `Tool` and `ToolResult`)
 
 ### Changed
