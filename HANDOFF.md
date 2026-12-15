@@ -17,4 +17,3 @@ Rules: ciresnave-bot only, never Opus (`--model sonnet`), short messages, PM all
 - macOS runners have no `~/.cargo/env`; hosted ones are sometimes never acquired (fails at 15 min): `gh run rerun <id> --failed`.
 - Run cargo through `python C:/Projects/tools/build-slot.py -- cargo ...`; `CARGO_BUILD_JOBS=2`; `cargo fmt --check` before push. `MSYS_NO_PATHCONV=1` for `git show origin/main:path`.
 - server.json versions must equal Cargo.toml (CI gate `.github/server_json_gate.sh`; the gate bumps them).
-- Patent records are private (board 635 A): `C:/Projects/patent-records/json-mcp-server/`, never in the repo, a PR or a commit. Re-check before a release adding a capability family, by 2027-10-25.
