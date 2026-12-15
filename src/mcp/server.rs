@@ -104,8 +104,15 @@ impl MCPServer {
             "tools/call" => {
                 if let Some(params) = request.params {
                     match self.handle_tool_call(params).await {
-                        Ok(result) => {
+                        Ok(mut result) => {
+                            // Moved across, as it can be as large as the file it came from.
+                            let structured = result.structured_content.take();
                             let mut result = json!(result);
+                            if let (Some(structured), Some(object)) =
+                                (structured, result.as_object_mut())
+                            {
+                                object.insert("structuredContent".to_string(), structured);
+                            }
                             if modern {
                                 add_modern_fields(&mut result, false);
                             }

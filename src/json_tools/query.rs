@@ -71,8 +71,8 @@ impl JsonQuery {
             .and_then(|v| v.as_str())
             .unwrap_or("json");
 
-        // A simple path is evaluated while parsing, keeping only what it matches. Everything
-        // else, including every error, goes through the full parse.
+        // Most paths are evaluated while parsing, keeping only what they need. The others, and
+        // every error, go through the full parse.
         let results = match path_stream::query_file(file_path, query) {
             Some(results) => results,
             None => {
@@ -102,18 +102,20 @@ impl JsonQuery {
         };
 
         let count = results_value.as_array().map_or(0, Vec::len);
+        let mut structured = json!({
+            "file_path": file_path,
+            "query": query,
+            "format": format,
+            "count": count,
+        });
+        // Moved in, not passed to `json!`, which would copy every result.
+        structured["results"] = results_value;
         Ok(ToolResult::success_structured(
             format!(
                 "Query results from '{}' using JSONPath '{}':\n\n{}",
                 file_path, query, output
             ),
-            json!({
-                "file_path": file_path,
-                "query": query,
-                "format": format,
-                "count": count,
-                "results": results_value,
-            }),
+            structured,
         ))
     }
 
