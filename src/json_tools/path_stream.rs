@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Evaluates simple JSONPaths while parsing, so only the matched values are kept in memory.
+//! Evaluates JSONPaths while parsing, so that the whole document is never held at once.
 //!
 //! The whole document is still parsed and validated. Anything this module does not handle,
 //! including any error, is left to the full parse, which stays the reference behaviour.
 
+use jsonpath_rust::JsonPath;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
+
+/// Matched values, each with the position of the union selector that matched it (0 otherwise).
+/// A stable sort on that position gives the order of the full parse.
+type Matches = Vec<(usize, Value)>;
 
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -17,51 +24,162 @@ enum Step {
     Wildcard,
 }
 
+/// The first step that needs more than "descend into this child".
+#[derive(Debug, PartialEq)]
+enum Tail {
+    /// `[?...]`: the query to run on each child, wrapped in a container of its own.
+    Filter(String),
+    /// `[-n]`
+    FromEnd(usize),
+    /// `[start:end:step]`
+    Slice(Option<i64>, Option<i64>, i64),
+    /// `[a,b]`: names and non-negative indexes.
+    Union(Vec<Step>),
+    /// `..name`
+    Descendant(String),
+}
+
+#[derive(Debug, PartialEq)]
+struct Path {
+    prefix: Vec<Step>,
+    tail: Option<Tail>,
+    /// What follows a `tail` other than a filter, as a query on the value it selects.
+    rest: Option<String>,
+}
+
 /// Returns the values `query` matches in the file, or `None` when the caller must parse the
-/// whole document: the path is not a simple one, or reading or parsing failed.
+/// whole document: the path cannot be evaluated piece by piece, or reading or parsing failed.
 pub(crate) fn query_file(file_path: &str, query: &str) -> Option<Vec<Value>> {
-    let steps = parse_simple(query)?;
+    let path = parse_path(query)?;
     let file = File::open(file_path).ok()?;
     let mut de = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let mut out = Vec::new();
+    let mut out = Matches::new();
     Walk {
-        steps: &steps,
+        path: &path,
+        steps: &path.prefix,
         out: &mut out,
     }
     .deserialize(&mut de)
     .ok()?;
     de.end().ok()?;
-    Some(out)
+    out.sort_by_key(|(selector, _)| *selector);
+    Some(out.into_iter().map(|(_, value)| value).collect())
 }
 
-/// Accepts `$` followed by one or more of `.name`, `['name']`, `["name"]`, `[N]`, `.*` and
-/// `[*]`, where `name` is ASCII letters, digits and `_` and does not start with a digit.
-fn parse_simple(query: &str) -> Option<Vec<Step>> {
+/// Accepts `$`, then any number of `.name`, `['name']`, `["name"]`, `[N]`, `.*` and `[*]`
+/// (`name` is ASCII letters, digits and `_` and does not start with a digit), then optionally
+/// one filter, negative index, slice, union or `..name` followed by steps that act on each
+/// selected value on its own (no `$`, no `,`).
+fn parse_path(query: &str) -> Option<Path> {
     let mut rest = query.strip_prefix('$')?;
-    let mut steps = Vec::new();
+    // The library is the judge of what is valid; anything it rejects is reported by it.
+    Value::Null.query(query).ok()?;
+    let mut prefix = Vec::new();
     while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("..") {
+            let (name, after) = match after.strip_prefix('[') {
+                Some(bracket) => {
+                    let (inner, after) = split_bracket(bracket)?;
+                    match parse_bracket(inner)? {
+                        Step::Key(name) => (name, after),
+                        _ => return None,
+                    }
+                }
+                None => {
+                    let (name, after) = split_name(after)?;
+                    (name.to_string(), after)
+                }
+            };
+            return finish(prefix, Tail::Descendant(name), after);
+        }
         if let Some(after) = rest.strip_prefix('.') {
             if let Some(after) = after.strip_prefix('*') {
-                steps.push(Step::Wildcard);
+                prefix.push(Step::Wildcard);
                 rest = after;
             } else {
-                let end = after
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(after.len());
-                let (name, after) = after.split_at(end);
-                if !is_name(name) {
-                    return None;
-                }
-                steps.push(Step::Key(name.to_string()));
+                let (name, after) = split_name(after)?;
+                prefix.push(Step::Key(name.to_string()));
                 rest = after;
             }
         } else {
-            let (inner, after) = rest.strip_prefix('[')?.split_once(']')?;
-            steps.push(parse_bracket(inner)?);
-            rest = after;
+            let (inner, after) = split_bracket(rest.strip_prefix('[')?)?;
+            if let Some(step) = parse_bracket(inner) {
+                prefix.push(step);
+                rest = after;
+                continue;
+            }
+            if inner.starts_with('?') {
+                // A second selector in the same brackets, or `$`, needs more than one child.
+                if has_top_level_comma(inner) || rest.contains('$') || after.contains(',') {
+                    return None;
+                }
+                let tail = Tail::Filter(format!("${rest}"));
+                return Some(Path {
+                    prefix,
+                    tail: Some(tail),
+                    rest: None,
+                });
+            }
+            return finish(prefix, parse_tail(inner)?, after);
         }
     }
-    (!steps.is_empty()).then_some(steps)
+    (!prefix.is_empty()).then_some(Path {
+        prefix,
+        tail: None,
+        rest: None,
+    })
+}
+
+fn finish(prefix: Vec<Step>, tail: Tail, after: &str) -> Option<Path> {
+    if after.contains('$') || after.contains(',') {
+        return None;
+    }
+    let rest = (!after.is_empty()).then(|| format!("${after}"));
+    if let Some(rest) = &rest {
+        Value::Null.query(rest).ok()?;
+    }
+    Some(Path {
+        prefix,
+        tail: Some(tail),
+        rest,
+    })
+}
+
+/// A bracket that is neither a single name, a non-negative index, `*` nor a filter.
+fn parse_tail(inner: &str) -> Option<Tail> {
+    if inner.contains(',') {
+        let selectors = inner
+            .split(',')
+            .map(|s| parse_bracket(s.trim()).filter(|s| *s != Step::Wildcard))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(Tail::Union(selectors));
+    }
+    if inner.contains(':') {
+        let mut parts = inner.split(':');
+        let mut bound = || match parts.next() {
+            None | Some("") => Some(None),
+            Some(text) => parse_integer(text).map(Some),
+        };
+        let (start, end, step) = (bound()?, bound()?, bound()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(Tail::Slice(start, end, step.unwrap_or(1)));
+    }
+    let from_end = parse_integer(inner).filter(|n| *n < 0)?;
+    usize::try_from(from_end.unsigned_abs())
+        .ok()
+        .map(Tail::FromEnd)
+}
+
+/// An integer written the one canonical way, short enough that no arithmetic on it overflows.
+fn parse_integer(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let canonical = !digits.is_empty()
+        && digits.len() <= 15
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (text == "0" || !digits.starts_with('0'));
+    canonical.then(|| text.parse().ok()).flatten()
 }
 
 fn parse_bracket(inner: &str) -> Option<Step> {
@@ -76,14 +194,58 @@ fn parse_bracket(inner: &str) -> Option<Step> {
             return is_name(name).then(|| Step::Key(name.to_string()));
         }
     }
-    let canonical = !inner.is_empty()
-        && inner.len() <= 15
-        && inner.bytes().all(|b| b.is_ascii_digit())
-        && (inner == "0" || !inner.starts_with('0'));
-    if !canonical {
-        return None;
-    }
-    inner.parse().ok().map(Step::Index)
+    let index = parse_integer(inner)?;
+    usize::try_from(index).ok().map(Step::Index)
+}
+
+/// Splits the text after a `[` at the matching `]`.
+fn split_bracket(text: &str) -> Option<(&str, &str)> {
+    let (end, _) = scan(text).find(|(_, event)| *event == Event::Close)?;
+    Some((&text[..end], &text[end + 1..]))
+}
+
+fn has_top_level_comma(inner: &str) -> bool {
+    scan(inner).any(|(_, event)| event == Event::Comma)
+}
+
+#[derive(PartialEq)]
+enum Event {
+    Comma,
+    Close,
+}
+
+/// The commas and closing brackets of `text` that are outside quotes and nested brackets.
+fn scan(text: &str) -> impl Iterator<Item = (usize, Event)> + '_ {
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    text.char_indices().filter_map(move |(at, c)| {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == open {
+                quote = None;
+            }
+            return None;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '[' | '(' => depth += 1,
+            ']' | ')' if depth > 0 => depth -= 1,
+            ']' => return Some((at, Event::Close)),
+            ',' if depth == 0 => return Some((at, Event::Comma)),
+            _ => {}
+        }
+        None
+    })
+}
+
+fn split_name(text: &str) -> Option<(&str, &str)> {
+    let end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    let (name, after) = text.split_at(end);
+    is_name(name).then_some((name, after))
 }
 
 fn is_name(name: &str) -> bool {
@@ -91,19 +253,87 @@ fn is_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Parses one value, pushing what the remaining steps match inside it onto `out`.
+/// Runs `query` on one piece of the document.
+fn apply<E: serde::de::Error>(
+    query: Option<&str>,
+    value: Value,
+    selector: usize,
+    out: &mut Matches,
+) -> Result<(), E> {
+    match query {
+        None => out.push((selector, value)),
+        Some(query) => out.extend(
+            value
+                .query(query)
+                .map_err(E::custom)?
+                .into_iter()
+                .map(|found| (selector, found.clone())),
+        ),
+    }
+    Ok(())
+}
+
+/// The indexes a slice selects from an array of `len` elements, as the library computes them.
+fn slice_indexes(len: i64, start: Option<i64>, end: Option<i64>, step: i64) -> Vec<i64> {
+    let norm = |i: i64| if i >= 0 { i } else { len + i };
+    let mut indexes = Vec::new();
+    if step > 0 {
+        let mut at = norm(start.unwrap_or(0)).clamp(0, len);
+        let upper = norm(end.unwrap_or(len)).clamp(0, len);
+        while at < upper {
+            indexes.push(at);
+            at += step;
+        }
+    } else if step < 0 {
+        let lower = norm(end.unwrap_or(-len - 1)).max(-1).min(len - 1);
+        let mut at = norm(start.unwrap_or(len - 1)).max(-1).min(len - 1);
+        while lower < at {
+            indexes.push(at);
+            at += step;
+        }
+    }
+    indexes
+}
+
+/// Matches per object key, with the order and replacement of repeated keys that a parsed
+/// `Value` has: a key keeps its first position and its last value.
+#[derive(Default)]
+struct ByKey {
+    position: HashMap<String, usize>,
+    found: Vec<Matches>,
+}
+
+impl ByKey {
+    fn insert(&mut self, key: String, found: Matches) {
+        match self.position.entry(key) {
+            Entry::Occupied(at) => self.found[*at.get()] = found,
+            Entry::Vacant(at) => {
+                at.insert(self.found.len());
+                self.found.push(found);
+            }
+        }
+    }
+
+    fn append_to(self, out: &mut Matches) {
+        out.extend(self.found.into_iter().flatten());
+    }
+}
+
+/// Parses one value, pushing what the remaining path matches inside it onto `out`.
 struct Walk<'a> {
+    path: &'a Path,
+    /// The part of the prefix still to descend.
     steps: &'a [Step],
-    out: &'a mut Vec<Value>,
+    out: &'a mut Matches,
 }
 
 impl<'de> DeserializeSeed<'de> for Walk<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        if self.steps.is_empty() {
+        if self.steps.is_empty() && self.path.tail.is_none() {
             self.out
-                .push(<Value as serde::Deserialize>::deserialize(deserializer)?);
+                .push((0, <Value as serde::Deserialize>::deserialize(deserializer)?));
             Ok(())
         } else {
             deserializer.deserialize_any(self)
@@ -119,17 +349,77 @@ impl<'de> Visitor<'de> for Walk<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let path = self.path;
+        let rest = path.rest.as_deref();
         let Some((step, steps)) = self.steps.split_first() else {
+            match &path.tail {
+                Some(Tail::Filter(query)) => {
+                    let mut by_key = ByKey::default();
+                    while let Some(key) = map.next_key::<String>()? {
+                        let mut child = Map::new();
+                        child.insert(key.clone(), map.next_value::<Value>()?);
+                        let mut found = Matches::new();
+                        apply(Some(query), Value::Object(child), 0, &mut found)?;
+                        by_key.insert(key, found);
+                    }
+                    by_key.append_to(self.out);
+                }
+                Some(Tail::Union(selectors)) => {
+                    let mut found: Vec<Matches> = selectors.iter().map(|_| Vec::new()).collect();
+                    while let Some(key) = map.next_key::<String>()? {
+                        let wanted = |s: &Step| matches!(s, Step::Key(k) if *k == key);
+                        if !selectors.iter().any(wanted) {
+                            map.next_value_seed(Skip)?;
+                            continue;
+                        }
+                        let value = map.next_value::<Value>()?;
+                        for (i, selector) in selectors.iter().enumerate() {
+                            if wanted(selector) {
+                                found[i].clear();
+                                apply(rest, value.clone(), i, &mut found[i])?;
+                            }
+                        }
+                    }
+                    self.out.extend(found.into_iter().flatten());
+                }
+                Some(Tail::Descendant(name)) => {
+                    // A node's own match comes before those inside its children.
+                    let mut direct = Matches::new();
+                    let mut by_key = ByKey::default();
+                    let deep = format!("$..['{name}']{}", rest.map_or("", |r| &r[1..]));
+                    while let Some(key) = map.next_key::<String>()? {
+                        let mut found = Matches::new();
+                        if key == *name {
+                            let value = map.next_value::<Value>()?;
+                            direct.clear();
+                            apply(Some(&deep), value.clone(), 0, &mut found)?;
+                            apply(rest, value, 0, &mut direct)?;
+                        } else {
+                            map.next_value_seed(Walk {
+                                path,
+                                steps: &[],
+                                out: &mut found,
+                            })?;
+                        }
+                        by_key.insert(key, found);
+                    }
+                    self.out.append(&mut direct);
+                    by_key.append_to(self.out);
+                }
+                // An index or a slice matches nothing in an object.
+                Some(Tail::FromEnd(_) | Tail::Slice(..)) | None => Skip.visit_map(map)?,
+            }
             return Ok(());
         };
         match step {
             Step::Key(wanted) => {
                 // A repeated key replaces the earlier one, as it does in a parsed `Value`.
-                let mut found = Vec::new();
+                let mut found = Matches::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if key == *wanted {
                         found.clear();
                         map.next_value_seed(Walk {
+                            path,
                             steps,
                             out: &mut found,
                         })?;
@@ -140,33 +430,123 @@ impl<'de> Visitor<'de> for Walk<'_> {
                 self.out.append(&mut found);
             }
             Step::Wildcard => {
-                // `Map` gives repeated keys the same order and replacement as a parsed `Value`.
-                let mut by_key = Map::new();
+                let mut by_key = ByKey::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    let mut found = Vec::new();
+                    let mut found = Matches::new();
                     map.next_value_seed(Walk {
+                        path,
                         steps,
                         out: &mut found,
                     })?;
-                    by_key.insert(key, Value::Array(found));
+                    by_key.insert(key, found);
                 }
-                for (_, found) in by_key {
-                    if let Value::Array(mut found) = found {
-                        self.out.append(&mut found);
-                    }
-                }
+                by_key.append_to(self.out);
             }
-            Step::Index(_) => {
-                while map.next_key_seed(Skip)?.is_some() {
-                    map.next_value_seed(Skip)?;
-                }
-            }
+            Step::Index(_) => Skip.visit_map(map)?,
         }
         Ok(())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let path = self.path;
+        let rest = path.rest.as_deref();
         let Some((step, steps)) = self.steps.split_first() else {
+            match &path.tail {
+                Some(Tail::Filter(query)) => {
+                    while let Some(value) = seq.next_element::<Value>()? {
+                        apply(Some(query), Value::Array(vec![value]), 0, self.out)?;
+                    }
+                }
+                Some(Tail::Union(selectors)) => {
+                    let mut index = 0usize;
+                    loop {
+                        let wanted = |s: &Step| *s == Step::Index(index);
+                        if selectors.iter().any(wanted) {
+                            let Some(value) = seq.next_element::<Value>()? else {
+                                break;
+                            };
+                            for (i, selector) in selectors.iter().enumerate() {
+                                if wanted(selector) {
+                                    apply(rest, value.clone(), i, self.out)?;
+                                }
+                            }
+                        } else if seq.next_element_seed(Skip)?.is_none() {
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                Some(Tail::Descendant(_)) => {
+                    while seq
+                        .next_element_seed(Walk {
+                            path,
+                            steps: &[],
+                            out: &mut *self.out,
+                        })?
+                        .is_some()
+                    {}
+                }
+                Some(Tail::FromEnd(back)) => {
+                    let mut last = VecDeque::new();
+                    while let Some(value) = seq.next_element::<Value>()? {
+                        last.push_back(value);
+                        if last.len() > *back {
+                            last.pop_front();
+                        }
+                    }
+                    if last.len() == *back
+                        && let Some(value) = last.pop_front()
+                    {
+                        apply(rest, value, 0, self.out)?;
+                    }
+                }
+                // The selected indexes are known without the length.
+                &Some(Tail::Slice(start, end, step))
+                    if step > 0 && start.unwrap_or(0) >= 0 && end.unwrap_or(0) >= 0 =>
+                {
+                    let start = start.unwrap_or(0);
+                    let mut index = 0i64;
+                    loop {
+                        let wanted = index >= start
+                            && end.is_none_or(|end| index < end)
+                            && (index - start) % step == 0;
+                        if wanted {
+                            let Some(value) = seq.next_element::<Value>()? else {
+                                break;
+                            };
+                            apply(rest, value, 0, self.out)?;
+                        } else if seq.next_element_seed(Skip)?.is_none() {
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                &Some(Tail::Slice(start, end, step)) => {
+                    // The length decides. Counting from the end with a forward step needs only
+                    // that many elements; otherwise every element's matches are held.
+                    let window = match start {
+                        Some(start) if step > 0 && start < 0 => start.unsigned_abs(),
+                        _ => u64::MAX,
+                    };
+                    let mut held = VecDeque::new();
+                    let mut len = 0i64;
+                    while let Some(value) = seq.next_element::<Value>()? {
+                        let mut found = Matches::new();
+                        apply(rest, value, 0, &mut found)?;
+                        held.push_back(found);
+                        if held.len() as u64 > window {
+                            held.pop_front();
+                        }
+                        len += 1;
+                    }
+                    let first = len - held.len() as i64;
+                    for index in slice_indexes(len, start, end, step) {
+                        // Each index is selected once, so its matches can be moved out.
+                        self.out.append(&mut held[(index - first) as usize]);
+                    }
+                }
+                None => Skip.visit_seq(seq)?,
+            }
             return Ok(());
         };
         let mut index = 0usize;
@@ -178,6 +558,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
             };
             let more = if wanted {
                 seq.next_element_seed(Walk {
+                    path,
                     steps,
                     out: &mut *self.out,
                 })?
@@ -214,7 +595,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
 
 /// Parses one value and drops it. Unlike `IgnoredAny`, this applies every check a full parse
 /// does (UTF-8, escapes, number range, nesting depth).
-struct Skip;
+pub(crate) struct Skip;
 
 impl<'de> DeserializeSeed<'de> for Skip {
     type Value = ();
@@ -266,7 +647,6 @@ impl<'de> Visitor<'de> for Skip {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonpath_rust::JsonPath;
     use std::io::Write;
 
     const DOCUMENTS: &[&str] = &[
@@ -281,6 +661,11 @@ mod tests {
         r#""just a string""#,
         r#"42"#,
         "  {\"a\" : [ {\"name\" : 0.1} ] }  \n",
+        r#"[0,1,2,3,4,5,6,7,8]"#,
+        r#"[{"a":1},{"a":2,"b":3},{"b":4},{},5,[9,8],"s",null]"#,
+        r#"{"a":[{"a":{"a":1,"b":2}},{"b":{"a":3}}],"name":{"name":{"name":4}},"b":0}"#,
+        r#"{"a":{"a":1},"x":{"a":2},"a":{"b":{"a":3}},"b":[{"a":4}]}"#,
+        r#"{"users":[{"name":"x","tags":[]},{"name":"y","tags":["q","r"]}],"users":[{"name":"z","tags":["s"]}]}"#,
     ];
 
     const QUERIES: &[&str] = &[
@@ -306,6 +691,67 @@ mod tests {
         "$.escaped",
         "$.escaped_",
         "$.missing",
+        "$[-1]",
+        "$[-2]",
+        "$[-9]",
+        "$[-99]",
+        "$.b.a[-1]",
+        "$.users[-1].name",
+        "$.users[-2].tags[0]",
+        "$[*][-1]",
+        "$[0:2]",
+        "$[1:]",
+        "$[:2]",
+        "$[::2]",
+        "$[1:8:3]",
+        "$[-2:]",
+        "$[-3:-1]",
+        "$[:-1]",
+        "$[2:-1]",
+        "$[::-1]",
+        "$[5:1:-2]",
+        "$[-1::-3]",
+        "$[0:9:0]",
+        "$[99:]",
+        "$[-99:]",
+        "$.users[0:2].name",
+        "$.b.a[::-1]",
+        "$[*][0:1]",
+        "$[0,2]",
+        "$[2,0,2]",
+        "$[0, 99]",
+        "$['a','b']",
+        "$['b','a','b']",
+        "$.users[1,0].name",
+        "$.*['a','b']",
+        "$[*]['a','b']",
+        "$[*][1,0]",
+        "$..a",
+        "$..b",
+        "$..name",
+        "$..['a']",
+        "$..a[0]",
+        "$..a.b",
+        "$..a..b",
+        "$..a[-1]",
+        "$..tags[*]",
+        "$.b..a",
+        "$[*]..a",
+        "$..missing",
+        "$[?@]",
+        "$[?@ > 1]",
+        "$[?@.a]",
+        "$[?(@.a > 1)]",
+        "$[?@.name == 'y']",
+        "$.users[?@.name].name",
+        "$.users[?length(@.tags) > 0].tags[0]",
+        "$.users[?@.name == 'x' || @.name == 'y']",
+        "$.users[?match(@.name, 'x')]",
+        "$.b.a[?@ >= 2]",
+        "$[*][?@ > 1]",
+        "$.*[?@]",
+        "$[?@['a','b']]",
+        "$[?@.a][-1]",
     ];
 
     fn file_with(bytes: &[u8]) -> tempfile::NamedTempFile {
@@ -314,24 +760,88 @@ mod tests {
         file
     }
 
+    /// Checks `query` against the full parse and returns how many values it matched.
+    fn agrees(file: &tempfile::NamedTempFile, document: &str, query: &str) -> usize {
+        let value: Value = serde_json::from_str(document).unwrap();
+        let expected: Vec<Value> = value.query(query).unwrap().into_iter().cloned().collect();
+        let actual = query_file(file.path().to_str().unwrap(), query)
+            .unwrap_or_else(|| panic!("not streamed: {query} on {document}"));
+        // Compare serialized text so that object key order counts.
+        assert_eq!(
+            serde_json::to_string(&actual).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
+            "{query} on {document}"
+        );
+        actual.len()
+    }
+
     #[test]
     fn matches_the_full_parse_on_every_document_and_path() {
+        let mut matched = 0;
         for document in DOCUMENTS {
             let file = file_with(document.as_bytes());
-            let value: Value = serde_json::from_str(document).unwrap();
             for query in QUERIES {
-                let expected: Vec<Value> =
-                    value.query(query).unwrap().into_iter().cloned().collect();
-                let actual = query_file(file.path().to_str().unwrap(), query)
-                    .unwrap_or_else(|| panic!("not streamed: {query} on {document}"));
-                // Compare serialized text so that object key order counts.
-                assert_eq!(
-                    serde_json::to_string(&actual).unwrap(),
-                    serde_json::to_string(&expected).unwrap(),
-                    "{query} on {document}"
-                );
+                matched += agrees(&file, document, query);
             }
         }
+        assert!(matched > 500, "the comparison is mostly empty: {matched}");
+    }
+
+    /// A small deterministic generator, so that a failure can be replayed.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        fn document(&mut self, depth: u32) -> String {
+            let kinds = if depth > 3 { 3 } else { 5 };
+            // The top level is always a container.
+            let kind = if depth == 0 {
+                3 + self.below(2)
+            } else {
+                self.below(kinds)
+            };
+            match kind {
+                0 => self.below(5).to_string(),
+                1 => "\"x\"".to_string(),
+                2 => "null".to_string(),
+                3 => {
+                    let items: Vec<String> = (0..self.below(6))
+                        .map(|_| self.document(depth + 1))
+                        .collect();
+                    format!("[{}]", items.join(","))
+                }
+                _ => {
+                    // Few names, so that repeated keys are common.
+                    let items: Vec<String> = (0..self.below(5))
+                        .map(|_| {
+                            let name = ["a", "b", "name", "tags", "users"][self.below(5) as usize];
+                            format!("\"{name}\":{}", self.document(depth + 1))
+                        })
+                        .collect();
+                    format!("{{{}}}", items.join(","))
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_documents_match_the_full_parse() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let mut matched = 0;
+        for _ in 0..200 {
+            let document = random.document(0);
+            let file = file_with(document.as_bytes());
+            for query in QUERIES {
+                matched += agrees(&file, &document, query);
+            }
+        }
+        assert!(matched > 1_000, "the comparison is mostly empty: {matched}");
     }
 
     #[test]
@@ -346,6 +856,7 @@ mod tests {
             b"{\"a\":1,\"z\":\"\xff\"}",
             b"{\"a\":1,\"\xff\":0}",
             br#"{"a":1"#,
+            br#"[1,2"#,
             deep.as_bytes(),
         ];
         for bytes in invalid {
@@ -358,7 +869,9 @@ mod tests {
                 "the full parse accepts {text}"
             );
             let file = file_with(bytes);
-            for query in ["$.a", "$.*", "$[0]"] {
+            for query in [
+                "$.a", "$.*", "$[0]", "$[-1]", "$[0:1]", "$[::-1]", "$[0,1]", "$..a", "$[?@]",
+            ] {
                 assert_eq!(
                     query_file(file.path().to_str().unwrap(), query),
                     None,
@@ -372,23 +885,25 @@ mod tests {
     fn other_paths_are_not_streamed() {
         for query in [
             "$",
-            "$..a",
-            "$[-1]",
+            "$..*",
+            "$..[0]",
+            "$[-0]",
             "$[01]",
-            "$[0:2]",
-            "$[0,1]",
-            "$['a','b']",
-            "$[?(@.a > 1)]",
+            "$[*,0]",
+            "$[0,-1]",
+            "$[0:1,2]",
+            "$[?@.a > $.limit]",
+            "$[?@.a, ?@.b]",
+            "$[?@.a]['a','b']",
+            "$[-1]['a','b']",
             "$['a b']",
             "$.1a",
-            "$.a ",
-            "$ .a",
             "a.b",
             "$.",
             "$[",
             "$[]",
         ] {
-            assert_eq!(parse_simple(query), None, "{query}");
+            assert_eq!(parse_path(query), None, "{query}");
         }
     }
 }

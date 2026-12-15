@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::json_tools::path_stream::Skip;
 use crate::mcp::protocol::{Tool, ToolCall, ToolResult};
 use crate::mcp::server::ToolHandler;
 use async_trait::async_trait;
 use jsonpath_rust::JsonPath;
+use serde::de::DeserializeSeed;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::File;
@@ -89,19 +91,21 @@ impl JsonStreaming {
             Value::Array(arr) => arr.len(),
             _ => 1,
         };
+        let mut structured = json!({
+            "file_path": file_path,
+            "offset": offset,
+            "limit": limit,
+            "count": count,
+            "stopped_at_limit": stopped_at_limit,
+        });
+        // Moved in, not passed to `json!`, which would copy every result.
+        structured["results"] = results;
         Ok(ToolResult::success_structured(
             format!(
                 "Streamed {} results from '{}' (offset: {}, limit: {}):{}\n\n{}",
                 count, file_path, offset, limit, note, output
             ),
-            json!({
-                "file_path": file_path,
-                "offset": offset,
-                "limit": limit,
-                "count": count,
-                "stopped_at_limit": stopped_at_limit,
-                "results": results,
-            }),
+            structured,
         ))
     }
 
@@ -156,7 +160,7 @@ impl JsonStreaming {
                 if line.trim().is_empty() {
                     continue;
                 }
-                if serde_json::from_str::<Value>(&line).is_err() {
+                if !is_json_value(&line) {
                     break;
                 }
                 seen += 1;
@@ -207,6 +211,11 @@ impl JsonStreaming {
             }
         } else {
             let content = std::fs::read_to_string(file_path)?;
+            // Past the first result there is nothing to return: check the document without
+            // building it. An invalid one goes on to the full parse, which reports it.
+            if offset > 0 && is_json_value(&content) {
+                return Ok((Value::Array(results), false));
+            }
             let json_value: Value = serde_json::from_str(&content)?;
 
             {
@@ -228,6 +237,12 @@ impl JsonStreaming {
 
         Ok((Value::Array(results), false))
     }
+}
+
+/// Whether a full parse would accept `text`, found without building the value.
+fn is_json_value(text: &str) -> bool {
+    let mut de = serde_json::Deserializer::from_str(text);
+    Skip.deserialize(&mut de).is_ok() && de.end().is_ok()
 }
 
 /// Returns the first byte that is not JSON whitespace (space, tab, CR, LF) without consuming it.

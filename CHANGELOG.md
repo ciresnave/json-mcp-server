@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (not breaking)
+
+### Changed
+- `json-query` also evaluates these while parsing, instead of loading the whole file: a filter (`[?...]`), a negative index, a slice, a union of names or indexes, and `..name`, after a simple path and followed by steps that do not use `$` or `,`. Results are unchanged. Still parsed whole: `..*`, `..[N]`, filters that use `$`, and more than one of these in ways that need several values at once. Memory depends on what the path has to hold; for example a filter holds one element at a time, and a slice with a negative end or step holds every match.
+- `json-read` of a single large object with `offset` above 0 checks the document without building it.
+- Results are no longer copied twice on their way into the response.
+- CI: the CodeRipper portfolio pin moves to 45a04632 (CodeRipper 0.48.27).
+- Documentation: one internal record was removed from the repository.
+
 ## 0.4.1 - 2026-12-10 (allocated by pm-assist; not breaking)
 
 ### Changed
@@ -70,7 +79,7 @@
 ## 0.3.2
 
 ### Changed
-- `docs/PATENT-SWEEP.md` re-swept for the 0.3.x line (MCP revision 2026-07-28: discovery, dual-era serving, cache hints): 6 more hits read, all clear. Docs only; not published to crates.io.
+- Documentation only; not published to crates.io.
 
 ## 0.3.1
 
@@ -124,13 +133,11 @@ First release since 0.1.0 on crates.io; includes everything in 0.1.17-0.1.19 bel
 
 ### Added
 - Hosted CI: fmt, clippy `-D warnings`, test, doc on Linux/Windows/macOS, MSRV, cargo-deny, cargo-audit, SPDX header check, CodeRipper portfolio job (advisory).
-- `docs/PATENT-SWEEP.md` completed: every hit's independent claims read, all clear.
 - `Cargo.lock` is tracked; every dependency is at its current release; every source file carries an SPDX header.
 
 ## 0.1.19
 
-### Added
-- `docs/PATENT-SWEEP.md`: patent sweep record for the 0.1.x/0.2.0 line.
+- Documentation only.
 
 ## 0.1.18
 

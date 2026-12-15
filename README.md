@@ -18,7 +18,7 @@ mcp-name: io.github.ciresnave/json-mcp-server
 
 ### Key Capabilities
 
-- **Large File Support**: Pagination for any JSON file; a top-level array is streamed element by element and stops at `limit`; line-delimited JSON is streamed line by line; `json-query` with a simple path (names, indexes, wildcards) keeps only the matched values; other queries, and `json-read` of a single large object, parse it whole
+- **Large File Support**: Pagination for any JSON file; a top-level array is streamed element by element and stops at `limit`; line-delimited JSON is streamed line by line; `json-query` evaluates most paths while parsing (names, indexes, wildcards, and one filter, negative index, slice, union or `..name`), holding only what the path needs; `..*`, filters that use `$`, and `json-read` of a single large object parse it whole
 - **JSONPath Querying**: Full JSONPath support for complex data extraction and filtering
 - **Flexible Writing**: Three modes (replace, merge, append)
 - **LLM-Optimized**: Detailed error messages and usage examples for optimal LLM interaction
@@ -264,7 +264,7 @@ $.products[?(@.category == 'electronics' && @.price < 500)].name
 ### Large File Handling
 - Line-delimited JSON: detected from the first lines of the file and read record by record
 - A top-level JSON array is read element by element and reading stops at `limit` (memory not measured); `json-read` parses any other single large JSON document whole before paging
-- `json-query` with a path made only of names, non-negative indexes and wildcards reads the whole file but keeps only the matches in memory
+- `json-query` reads the whole file but, for most paths, holds only what the path needs; `..*`, `..[N]` and filters that use `$` load the document
 
 ### Best Practices
 - Use specific JSONPath queries to filter data early
