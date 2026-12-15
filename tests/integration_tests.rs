@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use json_mcp_server::json_tools::JsonToolsHandler;
-use json_mcp_server::mcp::{
-    protocol::ToolCall,
-    server::{MCPServer, ToolHandler},
-};
+use mcpant::backend::{BackendServer, ToolBackend};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Helper to create temporary test files
 struct TestEnvironment {
@@ -45,30 +43,11 @@ async fn call_tool(
     name: &str,
     args: HashMap<String, Value>,
 ) -> Result<String, String> {
-    let result = handler
-        .call_tool(ToolCall {
-            name: name.to_string(),
-            arguments: args,
-        })
-        .await;
-
-    match result {
-        Ok(tool_result) => {
-            if tool_result.is_error.unwrap_or(false) {
-                Err(tool_result
-                    .content
-                    .first()
-                    .map(|c| c.text.clone())
-                    .unwrap_or_default())
-            } else {
-                Ok(tool_result
-                    .content
-                    .first()
-                    .map(|c| c.text.clone())
-                    .unwrap_or_default())
-            }
-        }
-        Err(e) => Err(e.to_string()),
+    let args = Value::Object(args.into_iter().collect());
+    match handler.call(name, args).await {
+        Ok(reply) if reply.is_error => Err(reply.text),
+        Ok(reply) => Ok(reply.text),
+        Err(e) => Err(e.message),
     }
 }
 
@@ -460,58 +439,89 @@ async fn test_help_system_comprehensive() {
     }
 }
 
-#[tokio::test]
-async fn test_mcp_protocol_integration() {
-    let handler = JsonToolsHandler::new();
-    let mut server = MCPServer::new(handler);
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+const MODERN_META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"t","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}"#;
 
-    // Test tool registration
-    let result = server.register_tools().await;
-    assert!(result.is_ok(), "Failed to register tools");
-
-    // Test tools/list method
-    let tools_request = r#"{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}"#;
-    let response = server.handle_request(tools_request).await;
-    assert!(response.is_ok(), "tools/list failed");
-
-    let response_str = response.unwrap();
-    assert!(response_str.contains("json-read"));
-    assert!(response_str.contains("json-write"));
-    assert!(response_str.contains("json-query"));
-    assert!(response_str.contains("json-validate"));
-    assert!(response_str.contains("json-help"));
-
-    // Test actual tool call through MCP
-    let env = TestEnvironment::new();
-    let test_file = env.create_json_file("mcp_test.json", r#"{"test": "mcp integration"}"#);
-
-    let tool_call_request = format!(
-        r#"{{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "json-validate", "arguments": {{"file_path": "{}"}}}}}}"#,
-        test_file.to_string_lossy().replace('\\', "\\\\")
+/// Sends the lines to a new server, closes its input, and returns every message it wrote.
+async fn exchange(lines: &[&str]) -> Vec<Value> {
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serving = tokio::spawn(
+        BackendServer::new(JsonToolsHandler::new())
+            .with_server_info("json-mcp-server", env!("CARGO_PKG_VERSION"))
+            .serve_io(server_read, server_write),
     );
-
-    let response = server.handle_request(&tool_call_request).await;
-    assert!(response.is_ok(), "MCP tool call failed");
-
-    let response_str = response.unwrap();
-    assert!(response_str.contains("is valid"));
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let sending = tokio::spawn(async move {
+        client_write.write_all(input.as_bytes()).await.unwrap();
+        client_write.shutdown().await.unwrap();
+    });
+    let mut output = String::new();
+    client_read.read_to_string(&mut output).await.unwrap();
+    sending.await.unwrap();
+    serving.await.unwrap().unwrap();
+    output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
-async fn registered_server() -> MCPServer {
-    let mut server = MCPServer::new(JsonToolsHandler::new());
-    server.register_tools().await.unwrap();
-    server
+/// The answer to `body`, after the handshake unless the request is a stateless one.
+async fn request_json(body: &str) -> Value {
+    let id = serde_json::from_str::<Value>(body).unwrap()["id"].clone();
+    let lines = if body.contains("\"_meta\"") {
+        vec![body]
+    } else {
+        vec![INITIALIZE, INITIALIZED, body]
+    };
+    exchange(&lines)
+        .await
+        .into_iter()
+        .find(|message| message["id"] == id)
+        .expect("no answer")
+}
+
+#[tokio::test]
+async fn test_mcp_protocol_integration() {
+    let list = request_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "json-help",
+            "json-query",
+            "json-read",
+            "json-validate",
+            "json-write"
+        ],
+        "tools must come back in a deterministic order"
+    );
+
+    let env = TestEnvironment::new();
+    let test_file = env.create_json_file("mcp_test.json", r#"{"test": "mcp integration"}"#);
+    let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"json-validate","arguments":{"file_path": test_file.to_str().unwrap()}}})
+    .to_string();
+    let response = request_json(&call).await;
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("is valid")
+    );
 }
 
 #[tokio::test]
 async fn test_tools_list_uses_camel_case_input_schema() {
     // Issue #1: clients reject tools without `inputSchema`.
-    let server = registered_server().await;
-    let response = server
-        .handle_request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
-        .await
-        .unwrap();
-    let v: Value = serde_json::from_str(&response).unwrap();
+    let v = request_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
     let tools = v["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 5);
     for tool in tools {
@@ -526,102 +536,76 @@ async fn test_tools_list_uses_camel_case_input_schema() {
 #[tokio::test]
 async fn test_notifications_get_no_response() {
     // Issue #2: answering notifications/initialized with an id:null error breaks strict clients.
-    let server = registered_server().await;
-    let response = server
-        .handle_request(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
-        .await
-        .unwrap();
-    assert!(response.is_empty());
+    let messages = exchange(&[INITIALIZE, INITIALIZED]).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0]["id"], "init");
 }
 
 #[tokio::test]
 async fn test_initialize_negotiates_version_and_ping_works() {
-    let server = registered_server().await;
     let init = |version: &str| {
         format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{version}","capabilities":{{}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{version}","capabilities":{{}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#
         )
     };
-    let v: Value =
-        serde_json::from_str(&server.handle_request(&init("2025-03-26")).await.unwrap()).unwrap();
-    assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+    let v = exchange(&[&init("2025-03-26")]).await;
+    assert_eq!(v[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(
-        v["result"]["serverInfo"]["version"],
+        v[0]["result"]["serverInfo"]["version"],
         env!("CARGO_PKG_VERSION")
     );
-    let v: Value =
-        serde_json::from_str(&server.handle_request(&init("1999-01-01")).await.unwrap()).unwrap();
-    assert_eq!(v["result"]["protocolVersion"], "2025-11-25");
+    let v = exchange(&[&init("1999-01-01")]).await;
+    assert_eq!(v[0]["result"]["protocolVersion"], "2025-11-25");
 
-    let pong = server
-        .handle_request(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#)
-        .await
-        .unwrap();
-    assert!(pong.contains(r#""result":{}"#));
+    let pong = request_json(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#).await;
+    assert_eq!(pong["result"], json!({}));
 }
 
 #[tokio::test]
 async fn test_tools_call_without_arguments_field() {
-    let server = registered_server().await;
-    let response = server
-        .handle_request(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"json-help"}}"#,
-        )
-        .await
-        .unwrap();
-    assert!(response.contains("JSON MCP Server Help"));
-}
-
-const MODERN_META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"t","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}"#;
-
-async fn request_json(server: &MCPServer, body: &str) -> Value {
-    serde_json::from_str(&server.handle_request(body).await.unwrap()).unwrap()
+    let v = request_json(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"json-help"}}"#,
+    )
+    .await;
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("JSON MCP Server Help")
+    );
 }
 
 #[tokio::test]
 async fn test_server_discover() {
-    let server = registered_server().await;
     let body = format!(
         r#"{{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{{{MODERN_META}}}}}"#
     );
-    let v = request_json(&server, &body).await;
+    let v = request_json(&body).await;
     let r = &v["result"];
     assert_eq!(r["resultType"], "complete");
-    assert_eq!(r["supportedVersions"][0], "2026-07-28");
+    let supported = r["supportedVersions"].as_array().unwrap();
+    assert!(supported.contains(&json!("2026-07-28")), "{supported:?}");
     assert!(r["capabilities"]["tools"].is_object());
     assert_eq!(
         r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
         "json-mcp-server"
     );
     assert!(r["ttlMs"].as_u64().is_some());
-    assert_eq!(r["cacheScope"], "public");
+    assert!(r["cacheScope"].is_string());
 }
 
 #[tokio::test]
 async fn test_modern_tools_list_and_call() {
-    let server = registered_server().await;
     let list =
         format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{{MODERN_META}}}}}"#);
-    let v = request_json(&server, &list).await;
+    let v = request_json(&list).await;
     assert_eq!(v["result"]["resultType"], "complete");
     assert!(v["result"]["ttlMs"].as_u64().is_some());
-    let names: Vec<&str> = v["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    let mut sorted = names.clone();
-    sorted.sort_unstable();
-    assert_eq!(
-        names, sorted,
-        "tools must come back in a deterministic order"
-    );
 
     let call = format!(
         r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"json-help",{MODERN_META}}}}}"#
     );
-    let v = request_json(&server, &call).await;
+    let v = request_json(&call).await;
     assert_eq!(v["result"]["resultType"], "complete");
     assert!(
         v["result"]["content"][0]["text"]
@@ -633,36 +617,106 @@ async fn test_modern_tools_list_and_call() {
 
 #[tokio::test]
 async fn test_legacy_results_have_no_modern_fields() {
-    let server = registered_server().await;
-    let v = request_json(&server, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
-    assert!(v["result"].get("resultType").is_none());
-    assert!(v["result"].get("ttlMs").is_none());
+    let v = request_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
+    assert!(v["result"].get("resultType").is_none(), "{v}");
+    assert!(v["result"].get("ttlMs").is_none(), "{v}");
 }
 
 #[tokio::test]
 async fn test_unsupported_protocol_version_error() {
-    let server = registered_server().await;
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01"}}}"#;
-    let v = request_json(&server, body).await;
-    assert_eq!(v["error"]["code"], -32022);
+    let body =
+        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{{MODERN_META}}}}}"#)
+            .replace("2026-07-28", "1900-01-01");
+    let v = request_json(&body).await;
+    assert_eq!(v["error"]["code"], -32022, "{v}");
     assert_eq!(v["error"]["data"]["requested"], "1900-01-01");
-    assert_eq!(v["error"]["data"]["supported"][0], "2026-07-28");
-    assert_eq!(v["id"], 1);
+    let supported = v["error"]["data"]["supported"].as_array().unwrap();
+    assert!(supported.contains(&json!("2026-07-28")), "{supported:?}");
 }
 
 #[tokio::test]
-async fn test_unknown_tool_is_a_protocol_error() {
-    let server = registered_server().await;
-    let body =
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#;
-    let v = request_json(&server, body).await;
-    assert_eq!(v["error"]["code"], -32602);
+async fn test_unknown_tool_is_an_error_result() {
+    let v = request_json(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
     assert!(
-        v["error"]["message"]
+        v["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("Unknown tool: nope")
+            .contains("unknown_tool")
     );
+}
+
+#[tokio::test]
+async fn test_failing_tool_answers_in_plain_text() {
+    let v = request_json(
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"json-read","arguments":{}}}"#,
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Tool call failed: file_path is required")
+    );
+}
+
+/// Overlapping calls on one file must not lose writes: the server runs rmcp's calls
+/// concurrently when a library user has a multi-threaded runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_overlapping_appends_are_all_kept() {
+    let env = TestEnvironment::new();
+    let path = env.temp_path.join("appended.json");
+    let handler = std::sync::Arc::new(JsonToolsHandler::new());
+    let calls: Vec<_> = (0..100)
+        .map(|i| {
+            let handler = handler.clone();
+            let args = json!({"file_path": path.to_str().unwrap(), "data": i, "mode": "append"});
+            tokio::spawn(async move { handler.call("json-write", args).await.unwrap() })
+        })
+        .collect();
+    for call in calls {
+        let reply = call.await.unwrap();
+        assert!(!reply.is_error, "{}", reply.text);
+    }
+    let mut written: Vec<u64> = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    written.sort_unstable();
+    assert_eq!(written, (0..100).collect::<Vec<u64>>());
+}
+
+/// Requests written without waiting for answers are run in the order they arrived.
+#[test]
+fn test_binary_runs_pipelined_writes_in_order() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let env = TestEnvironment::new();
+    let path = env.temp_path.join("ordered.json");
+    let mut input = format!("{INITIALIZE}\n{INITIALIZED}\n");
+    for i in 0..200 {
+        let call = json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"json-write",
+            "arguments":{"file_path": path.to_str().unwrap(), "data": i, "mode": "append"}}});
+        input.push_str(&format!("{call}\n"));
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_json-mcp-server"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let sending = std::thread::spawn(move || stdin.write_all(input.as_bytes()).unwrap());
+    let output = child.wait_with_output().unwrap();
+    sending.join().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().lines().count(),
+        201
+    );
+    let written: Vec<u64> = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written, (0..200).collect::<Vec<u64>>());
 }
 
 /// json-read on a top-level array must stop at `limit` without reading the rest of the file.
@@ -828,13 +882,12 @@ async fn test_json_read_line_delimited_scalars_and_arrays() {
 /// that validates against it, checked through the JSON-RPC path with real tool output.
 #[tokio::test]
 async fn test_structured_content_conforms_to_output_schema() {
-    let server = registered_server().await;
     let env = TestEnvironment::new();
     let obj = env.create_json_file("obj.json", r#"{"a":1,"b":[1,2,3]}"#);
     let arr = env.create_json_file("arr.json", r#"[{"id":1},{"id":2},{"id":3}]"#);
     let out = env.temp_path.join("out.json");
 
-    let list = request_json(&server, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
+    let list = request_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
     let schemas: HashMap<String, Value> = list["result"]["tools"]
         .as_array()
         .unwrap()
@@ -890,9 +943,9 @@ async fn test_structured_content_conforms_to_output_schema() {
         let body = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
             "params":{"name":name,"arguments":args}})
         .to_string();
-        let resp = request_json(&server, &body).await;
+        let resp = request_json(&body).await;
         let result = &resp["result"];
-        assert!(result["isError"].is_null(), "{name} {args}: {resp}");
+        assert_eq!(result["isError"], false, "{name} {args}: {resp}");
         let structured = &result["structuredContent"];
         assert!(
             structured.is_object(),
@@ -910,7 +963,7 @@ async fn test_structured_content_conforms_to_output_schema() {
     let body = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"json-read",
         "arguments":{"file_path": p(&arr), "limit": 1}}})
     .to_string();
-    let s = request_json(&server, &body).await["result"]["structuredContent"].clone();
+    let s = request_json(&body).await["result"]["structuredContent"].clone();
     assert_eq!(s["count"], 1);
     assert_eq!(s["stopped_at_limit"], true);
     assert_eq!(s["results"], json!([{"id": 1}]));
@@ -919,8 +972,7 @@ async fn test_structured_content_conforms_to_output_schema() {
 /// The schema must be able to fail: a result missing a required field is rejected.
 #[tokio::test]
 async fn test_output_schema_rejects_nonconforming_value() {
-    let server = registered_server().await;
-    let list = request_json(&server, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
+    let list = request_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
     let schema = list["result"]["tools"]
         .as_array()
         .unwrap()

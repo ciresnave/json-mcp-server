@@ -23,7 +23,7 @@ mcp-name: io.github.ciresnave/json-mcp-server
 - **Flexible Writing**: Three modes (replace, merge, append)
 - **LLM-Optimized**: Detailed error messages and usage examples for optimal LLM interaction
 - **Bounded Output**: Pagination (`limit`/`offset`) keeps each response small
-- **MCP**: tools-only server over stdio; json-read, json-write, json-query and json-validate declare an `outputSchema` and return `structuredContent` beside the text result (json-help is text only); speaks MCP revision 2026-07-28 (stateless, `server/discover`) and the handshake revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. Not implemented: pagination cursors on `tools/list` (all five tools come back in one page), `subscriptions/listen`
+- **MCP**: tools-only server over stdio; json-read, json-write, json-query and json-validate declare an `outputSchema` and return `structuredContent` beside the text result (json-help is text only); served through [`mcpant`](https://crates.io/crates/mcpant); speaks MCP revision 2026-07-28 (stateless, `server/discover`) and the handshake revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. Calls run one at a time. One request line is limited to 16 MiB. Not implemented: pagination cursors on `tools/list` (all five tools come back in one page), `subscriptions/listen`
 - **Debug Logging**: Set `MCP_DEBUG_LOG=<file>` to log every message to a file (off by default; stdout stays clean JSON-RPC)
 
 ## 📦 Installation
@@ -114,7 +114,7 @@ The JSON MCP Server communicates via JSON-RPC over stdin/stdout following the Mo
    cargo run
    ```
 
-2. **Get help**: Use the `json-help` tool to learn about available functionality:
+2. **Get help**: after the `initialize` handshake your MCP client performs, use the `json-help` tool to learn about available functionality:
    ```json
    {
      "jsonrpc": "2.0",
@@ -336,11 +336,8 @@ For detailed setup instructions, troubleshooting, and advanced configurations, s
 json-mcp-server/
 ├── src/                    # Source code
 │   ├── main.rs            # Application entry point and MCP server
-│   ├── lib.rs             # Library exports for testing
-│   ├── mcp/               # MCP protocol implementation
-│   │   ├── mod.rs
-│   │   ├── protocol.rs    # Protocol definitions and types
-│   │   └── server.rs      # MCP server implementation
+│   ├── lib.rs             # Library exports
+│   ├── debug_log.rs       # MCP_DEBUG_LOG
 │   └── json_tools/        # JSON tool implementations
 │       ├── mod.rs
 │       ├── handler.rs     # Tool coordination and help system

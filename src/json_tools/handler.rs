@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::json_tools::definition;
 use crate::json_tools::{operations::JsonOperations, query::JsonQuery, streaming::JsonStreaming};
-use crate::mcp::protocol::{Tool, ToolCall, ToolResult};
-use crate::mcp::server::ToolHandler;
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use mcpant::backend::{ToolBackend, ToolDefinition, ToolFailure, ToolReply};
+use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
 
 pub struct JsonToolsHandler {
     operations: JsonOperations,
     query: JsonQuery,
     streaming: JsonStreaming,
+    /// rmcp runs each request in its own task, so calls can overlap. They run one at a time:
+    /// two overlapping writes to one file would lose data.
+    one_at_a_time: Mutex<()>,
 }
 
 impl JsonToolsHandler {
@@ -17,14 +20,15 @@ impl JsonToolsHandler {
             operations: JsonOperations::new(),
             query: JsonQuery::new(),
             streaming: JsonStreaming::new(),
+            one_at_a_time: Mutex::new(()),
         }
     }
 
-    fn create_json_help_tool() -> Tool {
-        Tool {
-            name: "json-help".to_string(),
-            description: "Get comprehensive help about all available JSON tools and their usage patterns. This tool provides guidance on how to effectively use the JSON MCP server for various tasks.".to_string(),
-            input_schema: json!({
+    fn create_json_help_tool() -> ToolDefinition {
+        definition(
+            "json-help",
+            "Get comprehensive help about all available JSON tools and their usage patterns. This tool provides guidance on how to effectively use the JSON MCP server for various tasks.",
+            json!({
                 "type": "object",
                 "properties": {
                     "topic": {
@@ -35,11 +39,11 @@ impl JsonToolsHandler {
                 },
                 "required": []
             }),
-            output_schema: None,
-        }
+            None,
+        )
     }
 
-    async fn handle_json_help(&self, args: &HashMap<String, Value>) -> anyhow::Result<ToolResult> {
+    fn handle_json_help(&self, args: &Map<String, Value>) -> ToolReply {
         let topic = args
             .get("topic")
             .and_then(|v| v.as_str())
@@ -356,7 +360,7 @@ The json-read tool reads line-delimited JSON (one object per line) record by rec
             }
         };
 
-        Ok(ToolResult::success(help_text.to_string()))
+        ToolReply::text(help_text)
     }
 }
 
@@ -366,34 +370,31 @@ impl Default for JsonToolsHandler {
     }
 }
 
-#[async_trait::async_trait]
-impl ToolHandler for JsonToolsHandler {
-    async fn get_tools(&self) -> anyhow::Result<Vec<Tool>> {
-        let mut tools = Vec::new();
-
-        // Add all tool categories
-        tools.extend(self.operations.get_tools().await?);
-        tools.extend(self.query.get_tools().await?);
-        tools.extend(self.streaming.get_tools().await?);
-
-        // Add help tool
+impl ToolBackend for JsonToolsHandler {
+    /// The tools, sorted by name.
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut tools = self.operations.definitions();
+        tools.extend(self.query.definitions());
+        tools.extend(self.streaming.definitions());
         tools.push(Self::create_json_help_tool());
-
-        Ok(tools)
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
     }
 
-    async fn call_tool(&self, tool_call: ToolCall) -> anyhow::Result<ToolResult> {
-        match tool_call.name.as_str() {
-            "json-help" => self.handle_json_help(&tool_call.arguments).await,
-            name if name.starts_with("json-write") || name.starts_with("json-validate") => {
-                self.operations.call_tool(tool_call).await
-            }
-            name if name.starts_with("json-query") => self.query.call_tool(tool_call).await,
-            name if name.starts_with("json-read") => self.streaming.call_tool(tool_call).await,
-            _ => Ok(ToolResult::error(format!(
-                "Unknown tool: {}",
-                tool_call.name
-            ))),
-        }
+    /// Runs one tool. A tool that fails answers with an `isError` reply in plain text.
+    async fn call(&self, name: &str, arguments: Value) -> Result<ToolReply, ToolFailure> {
+        let Value::Object(args) = arguments else {
+            return Err(ToolFailure::bad_request("arguments must be an object"));
+        };
+        let _running = self.one_at_a_time.lock().await;
+        let reply = match name {
+            "json-help" => Ok(self.handle_json_help(&args)),
+            "json-write" => self.operations.handle_write(&args).await,
+            "json-validate" => self.operations.handle_validate(&args).await,
+            "json-query" => self.query.handle_query(&args).await,
+            "json-read" => self.streaming.handle_stream_read(&args).await,
+            other => return Err(ToolFailure::unknown_tool(other)),
+        };
+        Ok(reply.unwrap_or_else(|e| ToolReply::error(format!("Tool call failed: {e}"))))
     }
 }

@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::json_tools::path_stream::Skip;
-use crate::mcp::protocol::{Tool, ToolCall, ToolResult};
-use crate::mcp::server::ToolHandler;
-use async_trait::async_trait;
+use crate::json_tools::{definition, with_data};
 use jsonpath_rust::JsonPath;
+use mcpant::backend::{ToolDefinition, ToolReply};
 use serde::de::DeserializeSeed;
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
@@ -17,11 +15,11 @@ impl JsonStreaming {
         Self
     }
 
-    fn create_stream_read_tool() -> Tool {
-        Tool {
-            name: "json-read".to_string(),
-            description: "Read and query JSON files efficiently. A top-level array or line-delimited file is streamed element by element and reading stops at `limit`; a single large object is parsed whole. Optional JSONPath filter applies per element.".to_string(),
-            input_schema: json!({
+    fn create_stream_read_tool() -> ToolDefinition {
+        definition(
+            "json-read",
+            "Read and query JSON files efficiently. A top-level array or line-delimited file is streamed element by element and reading stops at `limit`; a single large object is parsed whole. Optional JSONPath filter applies per element.",
+            json!({
                 "type": "object",
                 "properties": {
                     "file_path": {
@@ -40,7 +38,7 @@ impl JsonStreaming {
                         "maximum": 10000
                     },
                     "offset": {
-                        "type": "integer", 
+                        "type": "integer",
                         "description": "Number of results to skip (default: 0)",
                         "default": 0,
                         "minimum": 0
@@ -48,7 +46,7 @@ impl JsonStreaming {
                 },
                 "required": ["file_path"]
             }),
-            output_schema: Some(json!({
+            Some(json!({
                 "type": "object",
                 "properties": {
                     "file_path": { "type": "string" },
@@ -60,13 +58,17 @@ impl JsonStreaming {
                 },
                 "required": ["file_path", "offset", "limit", "count", "stopped_at_limit", "results"]
             })),
-        }
+        )
     }
 
-    async fn handle_stream_read(
+    pub(super) fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![Self::create_stream_read_tool()]
+    }
+
+    pub(super) async fn handle_stream_read(
         &self,
-        args: &HashMap<String, Value>,
-    ) -> anyhow::Result<ToolResult> {
+        args: &Map<String, Value>,
+    ) -> anyhow::Result<ToolReply> {
         let file_path = args.get("file_path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!(
@@ -100,7 +102,7 @@ impl JsonStreaming {
         });
         // Moved in, not passed to `json!`, which would copy every result.
         structured["results"] = results;
-        Ok(ToolResult::success_structured(
+        Ok(with_data(
             format!(
                 "Streamed {} results from '{}' (offset: {}, limit: {}):{}\n\n{}",
                 count, file_path, offset, limit, note, output
@@ -305,22 +307,5 @@ impl<'de> serde::de::Visitor<'de> for ArrayCollector<'_> {
 impl Default for JsonStreaming {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[async_trait]
-impl ToolHandler for JsonStreaming {
-    async fn get_tools(&self) -> anyhow::Result<Vec<Tool>> {
-        Ok(vec![Self::create_stream_read_tool()])
-    }
-
-    async fn call_tool(&self, tool_call: ToolCall) -> anyhow::Result<ToolResult> {
-        match tool_call.name.as_str() {
-            "json-read" => self.handle_stream_read(&tool_call.arguments).await,
-            _ => Ok(ToolResult::error(format!(
-                "Unknown tool: {}",
-                tool_call.name
-            ))),
-        }
     }
 }
