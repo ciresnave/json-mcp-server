@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (not breaking)
+## 0.4.2 - 2026-12-15 (allocated by pm-assist; not breaking)
 
 ### Changed
 - `json-query` also evaluates these while parsing, instead of loading the whole file: a filter (`[?...]`), a negative index, a slice, a union of names or indexes, and `..name`, after a simple path and followed by steps that do not use `$` or `,`. Results are unchanged. Still parsed whole: `..*`, `..[N]`, filters that use `$`, and more than one of these in ways that need several values at once. Memory depends on what the path has to hold; for example a filter holds one element at a time, and a slice with a negative end or step holds every match.
