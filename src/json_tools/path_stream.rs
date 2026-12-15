@@ -4,9 +4,12 @@
 //! The whole document is still parsed and validated. Anything this module does not handle,
 //! including any error, is left to the full parse, which stays the reference behaviour.
 
-use jsonpath_rust::JsonPath;
+use jsonpath_rust::parser::model::JpQuery;
+use jsonpath_rust::parser::parse_json_path;
+use jsonpath_rust::query::JsonPathEvalContext;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -28,23 +31,36 @@ enum Step {
 #[derive(Debug, PartialEq)]
 enum Tail {
     /// `[?...]`: the query to run on each child, wrapped in a container of its own.
-    Filter(String),
+    Filter(JpQuery),
     /// `[-n]`
     FromEnd(usize),
     /// `[start:end:step]`
     Slice(Option<i64>, Option<i64>, i64),
     /// `[a,b]`: names and non-negative indexes.
     Union(Vec<Step>),
-    /// `..name`
-    Descendant(String),
+    /// `..name`, with the query that finds the matches inside a matched value.
+    Descendant(String, JpQuery),
 }
 
-#[derive(Debug, PartialEq)]
 struct Path {
     prefix: Vec<Step>,
     tail: Option<Tail>,
     /// What follows a `tail` other than a filter, as a query on the value it selects.
-    rest: Option<String>,
+    rest: Option<JpQuery>,
+    /// What the library keeps between runs of those queries.
+    context: RefCell<JsonPathEvalContext>,
+}
+
+impl Path {
+    fn new(prefix: Vec<Step>, tail: Option<Tail>, rest: Option<JpQuery>) -> Self {
+        let context = RefCell::default();
+        Self {
+            prefix,
+            tail,
+            rest,
+            context,
+        }
+    }
 }
 
 /// Returns the values `query` matches in the file, or `None` when the caller must parse the
@@ -73,7 +89,7 @@ pub(crate) fn query_file(file_path: &str, query: &str) -> Option<Vec<Value>> {
 fn parse_path(query: &str) -> Option<Path> {
     let mut rest = query.strip_prefix('$')?;
     // The library is the judge of what is valid; anything it rejects is reported by it.
-    Value::Null.query(query).ok()?;
+    parse_json_path(query).ok()?;
     let mut prefix = Vec::new();
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("..") {
@@ -90,7 +106,8 @@ fn parse_path(query: &str) -> Option<Path> {
                     (name.to_string(), after)
                 }
             };
-            return finish(prefix, Tail::Descendant(name), after);
+            let deep = parse_json_path(&format!("$..['{name}']{after}")).ok()?;
+            return finish(prefix, Tail::Descendant(name, deep), after);
         }
         if let Some(after) = rest.strip_prefix('.') {
             if let Some(after) = after.strip_prefix('*') {
@@ -113,36 +130,24 @@ fn parse_path(query: &str) -> Option<Path> {
                 if has_top_level_comma(inner) || rest.contains('$') || after.contains(',') {
                     return None;
                 }
-                let tail = Tail::Filter(format!("${rest}"));
-                return Some(Path {
-                    prefix,
-                    tail: Some(tail),
-                    rest: None,
-                });
+                let tail = Tail::Filter(parse_json_path(&format!("${rest}")).ok()?);
+                return Some(Path::new(prefix, Some(tail), None));
             }
             return finish(prefix, parse_tail(inner)?, after);
         }
     }
-    (!prefix.is_empty()).then_some(Path {
-        prefix,
-        tail: None,
-        rest: None,
-    })
+    (!prefix.is_empty()).then(|| Path::new(prefix, None, None))
 }
 
 fn finish(prefix: Vec<Step>, tail: Tail, after: &str) -> Option<Path> {
     if after.contains('$') || after.contains(',') {
         return None;
     }
-    let rest = (!after.is_empty()).then(|| format!("${after}"));
-    if let Some(rest) = &rest {
-        Value::Null.query(rest).ok()?;
-    }
-    Some(Path {
-        prefix,
-        tail: Some(tail),
-        rest,
-    })
+    let rest = match after {
+        "" => None,
+        _ => Some(parse_json_path(&format!("${after}")).ok()?),
+    };
+    Some(Path::new(prefix, Some(tail), rest))
 }
 
 /// A bracket that is neither a single name, a non-negative index, `*` nor a filter.
@@ -253,24 +258,27 @@ fn is_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Runs `query` on one piece of the document.
-fn apply<E: serde::de::Error>(
-    query: Option<&str>,
-    value: Value,
-    selector: usize,
-    out: &mut Matches,
-) -> Result<(), E> {
-    match query {
-        None => out.push((selector, value)),
-        Some(query) => out.extend(
-            value
-                .query(query)
-                .map_err(E::custom)?
-                .into_iter()
-                .map(|found| (selector, found.clone())),
-        ),
+impl Path {
+    /// Runs `query`, if there is one, on one piece of the document.
+    fn apply<E: serde::de::Error>(
+        &self,
+        query: Option<&JpQuery>,
+        value: Value,
+        selector: usize,
+        out: &mut Matches,
+    ) -> Result<(), E> {
+        match query {
+            None => out.push((selector, value)),
+            Some(query) => out.extend(
+                query
+                    .execute_with_context(&value, &mut self.context.borrow_mut())
+                    .map_err(E::custom)?
+                    .into_iter()
+                    .map(|found| (selector, found.val().clone())),
+            ),
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The indexes a slice selects from an array of `len` elements, as the library computes them.
@@ -350,7 +358,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let path = self.path;
-        let rest = path.rest.as_deref();
+        let rest = path.rest.as_ref();
         let Some((step, steps)) = self.steps.split_first() else {
             match &path.tail {
                 Some(Tail::Filter(query)) => {
@@ -359,7 +367,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
                         let mut child = Map::new();
                         child.insert(key.clone(), map.next_value::<Value>()?);
                         let mut found = Matches::new();
-                        apply(Some(query), Value::Object(child), 0, &mut found)?;
+                        path.apply(Some(query), Value::Object(child), 0, &mut found)?;
                         by_key.insert(key, found);
                     }
                     by_key.append_to(self.out);
@@ -376,24 +384,23 @@ impl<'de> Visitor<'de> for Walk<'_> {
                         for (i, selector) in selectors.iter().enumerate() {
                             if wanted(selector) {
                                 found[i].clear();
-                                apply(rest, value.clone(), i, &mut found[i])?;
+                                path.apply(rest, value.clone(), i, &mut found[i])?;
                             }
                         }
                     }
                     self.out.extend(found.into_iter().flatten());
                 }
-                Some(Tail::Descendant(name)) => {
+                Some(Tail::Descendant(name, deep)) => {
                     // A node's own match comes before those inside its children.
                     let mut direct = Matches::new();
                     let mut by_key = ByKey::default();
-                    let deep = format!("$..['{name}']{}", rest.map_or("", |r| &r[1..]));
                     while let Some(key) = map.next_key::<String>()? {
                         let mut found = Matches::new();
                         if key == *name {
                             let value = map.next_value::<Value>()?;
                             direct.clear();
-                            apply(Some(&deep), value.clone(), 0, &mut found)?;
-                            apply(rest, value, 0, &mut direct)?;
+                            path.apply(Some(deep), value.clone(), 0, &mut found)?;
+                            path.apply(rest, value, 0, &mut direct)?;
                         } else {
                             map.next_value_seed(Walk {
                                 path,
@@ -449,12 +456,12 @@ impl<'de> Visitor<'de> for Walk<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let path = self.path;
-        let rest = path.rest.as_deref();
+        let rest = path.rest.as_ref();
         let Some((step, steps)) = self.steps.split_first() else {
             match &path.tail {
                 Some(Tail::Filter(query)) => {
                     while let Some(value) = seq.next_element::<Value>()? {
-                        apply(Some(query), Value::Array(vec![value]), 0, self.out)?;
+                        path.apply(Some(query), Value::Array(vec![value]), 0, self.out)?;
                     }
                 }
                 Some(Tail::Union(selectors)) => {
@@ -467,7 +474,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
                             };
                             for (i, selector) in selectors.iter().enumerate() {
                                 if wanted(selector) {
-                                    apply(rest, value.clone(), i, self.out)?;
+                                    path.apply(rest, value.clone(), i, self.out)?;
                                 }
                             }
                         } else if seq.next_element_seed(Skip)?.is_none() {
@@ -476,7 +483,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
                         index += 1;
                     }
                 }
-                Some(Tail::Descendant(_)) => {
+                Some(Tail::Descendant(..)) => {
                     while seq
                         .next_element_seed(Walk {
                             path,
@@ -497,7 +504,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
                     if last.len() == *back
                         && let Some(value) = last.pop_front()
                     {
-                        apply(rest, value, 0, self.out)?;
+                        path.apply(rest, value, 0, self.out)?;
                     }
                 }
                 // The selected indexes are known without the length.
@@ -514,7 +521,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
                             let Some(value) = seq.next_element::<Value>()? else {
                                 break;
                             };
-                            apply(rest, value, 0, self.out)?;
+                            path.apply(rest, value, 0, self.out)?;
                         } else if seq.next_element_seed(Skip)?.is_none() {
                             break;
                         }
@@ -532,7 +539,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
                     let mut len = 0i64;
                     while let Some(value) = seq.next_element::<Value>()? {
                         let mut found = Matches::new();
-                        apply(rest, value, 0, &mut found)?;
+                        path.apply(rest, value, 0, &mut found)?;
                         held.push_back(found);
                         if held.len() as u64 > window {
                             held.pop_front();
@@ -647,6 +654,7 @@ impl<'de> Visitor<'de> for Skip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jsonpath_rust::JsonPath;
     use std::io::Write;
 
     const DOCUMENTS: &[&str] = &[
@@ -903,7 +911,7 @@ mod tests {
             "$[",
             "$[]",
         ] {
-            assert_eq!(parse_path(query), None, "{query}");
+            assert!(parse_path(query).is_none(), "{query}");
         }
     }
 }
