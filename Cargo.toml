@@ -21,8 +21,7 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 jsonpath-rust = "1.0.13"
-async-trait = "0.1.92"
-tracing = "0.1.44"
+mcpant = { version = "0.2.0", features = ["backend"] }
 jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]

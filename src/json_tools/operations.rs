@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::mcp::protocol::{Tool, ToolCall, ToolResult};
-use crate::mcp::server::ToolHandler;
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use crate::json_tools::{definition, with_data};
+use mcpant::backend::{ToolDefinition, ToolReply};
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::Path;
 
@@ -13,12 +12,11 @@ impl JsonOperations {
         Self
     }
 
-    fn create_write_tool() -> Tool {
-        Tool {
-            name: "json-write".to_string(),
-            description: "Write or update a JSON file with support for different write modes"
-                .to_string(),
-            input_schema: json!({
+    fn create_write_tool() -> ToolDefinition {
+        definition(
+            "json-write",
+            "Write or update a JSON file with support for different write modes",
+            json!({
                 "type": "object",
                 "properties": {
                     "file_path": {
@@ -47,7 +45,7 @@ impl JsonOperations {
                 },
                 "required": ["file_path", "data"]
             }),
-            output_schema: Some(json!({
+            Some(json!({
                 "type": "object",
                 "properties": {
                     "file_path": { "type": "string", "description": "The file that was written" },
@@ -55,14 +53,14 @@ impl JsonOperations {
                 },
                 "required": ["file_path", "mode"]
             })),
-        }
+        )
     }
 
-    fn create_validate_tool() -> Tool {
-        Tool {
-            name: "json-validate".to_string(),
-            description: "Validate JSON file syntax and structure".to_string(),
-            input_schema: json!({
+    fn create_validate_tool() -> ToolDefinition {
+        definition(
+            "json-validate",
+            "Validate JSON file syntax and structure",
+            json!({
                 "type": "object",
                 "properties": {
                     "file_path": {
@@ -75,7 +73,7 @@ impl JsonOperations {
                 },
                 "required": ["file_path"]
             }),
-            output_schema: Some(json!({
+            Some(json!({
                 "type": "object",
                 "properties": {
                     "file_path": { "type": "string" },
@@ -87,10 +85,17 @@ impl JsonOperations {
                 },
                 "required": ["file_path", "valid", "type", "size_bytes"]
             })),
-        }
+        )
     }
 
-    async fn handle_write(&self, args: &HashMap<String, Value>) -> anyhow::Result<ToolResult> {
+    pub(super) fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![Self::create_write_tool(), Self::create_validate_tool()]
+    }
+
+    pub(super) async fn handle_write(
+        &self,
+        args: &Map<String, Value>,
+    ) -> anyhow::Result<ToolReply> {
         let file_path = args.get("file_path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!(
@@ -138,7 +143,7 @@ impl JsonOperations {
                         }
                         existing_json
                     } else {
-                        return Ok(ToolResult::error(
+                        return Ok(ToolReply::error(
                             "Merge mode requires both existing and new data to be objects"
                                 .to_string(),
                         ));
@@ -163,7 +168,7 @@ impl JsonOperations {
                         }
                         existing_json
                     } else {
-                        return Ok(ToolResult::error(
+                        return Ok(ToolReply::error(
                             "Append mode requires existing data to be an array".to_string(),
                         ));
                     }
@@ -175,7 +180,7 @@ impl JsonOperations {
                     }
                 }
             }
-            _ => return Ok(ToolResult::error(format!("Unknown write mode: {}", mode))),
+            _ => return Ok(ToolReply::error(format!("Unknown write mode: {}", mode))),
         };
 
         // Write the file
@@ -188,7 +193,7 @@ impl JsonOperations {
         fs::write(file_path, content)
             .map_err(|e| anyhow::anyhow!("Failed to write file '{}': {}", file_path, e))?;
 
-        Ok(ToolResult::success_structured(
+        Ok(with_data(
             format!(
                 "Successfully wrote JSON to '{}' using {} mode",
                 file_path, mode
@@ -197,7 +202,10 @@ impl JsonOperations {
         ))
     }
 
-    async fn handle_validate(&self, args: &HashMap<String, Value>) -> anyhow::Result<ToolResult> {
+    pub(super) async fn handle_validate(
+        &self,
+        args: &Map<String, Value>,
+    ) -> anyhow::Result<ToolReply> {
         let file_path = args.get("file_path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!(
@@ -206,7 +214,7 @@ impl JsonOperations {
 
         // Check if file exists
         if !Path::new(file_path).exists() {
-            return Ok(ToolResult::error(format!(
+            return Ok(ToolReply::error(format!(
                 "File '{}' does not exist",
                 file_path
             )));
@@ -240,7 +248,7 @@ impl JsonOperations {
                     _ => {}
                 }
 
-                Ok(ToolResult::success_structured(
+                Ok(with_data(
                     format!(
                         "JSON file '{}' is valid:\n- Type: {}\n- Size: {} bytes\n- Structure: {}",
                         file_path,
@@ -257,7 +265,7 @@ impl JsonOperations {
                     structured,
                 ))
             }
-            Err(e) => Ok(ToolResult::error(format!(
+            Err(e) => Ok(ToolReply::error(format!(
                 "JSON validation failed for '{}': {}",
                 file_path, e
             ))),
@@ -268,26 +276,5 @@ impl JsonOperations {
 impl Default for JsonOperations {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[async_trait::async_trait]
-impl ToolHandler for JsonOperations {
-    async fn get_tools(&self) -> anyhow::Result<Vec<Tool>> {
-        Ok(vec![
-            Self::create_write_tool(),
-            Self::create_validate_tool(),
-        ])
-    }
-
-    async fn call_tool(&self, tool_call: ToolCall) -> anyhow::Result<ToolResult> {
-        match tool_call.name.as_str() {
-            "json-write" => self.handle_write(&tool_call.arguments).await,
-            "json-validate" => self.handle_validate(&tool_call.arguments).await,
-            _ => Ok(ToolResult::error(format!(
-                "Unknown tool: {}",
-                tool_call.name
-            ))),
-        }
     }
 }

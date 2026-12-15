@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (**BREAKING**)
+
+### Changed
+- The protocol is now served by [`mcpant`](https://crates.io/crates/mcpant) 0.2.0 (over `rmcp`) in place of this crate's own implementation. The tools, their schemas and their results are unchanged.
+- **BREAKING (library):** the `mcp` module is removed. `JsonToolsHandler` implements `mcpant::backend::ToolBackend` (`definitions`, `call`) in place of `ToolHandler` (`get_tools`, `call_tool`); the other tool types no longer implement a trait.
+- **BREAKING (protocol):** a failing tool and an unknown tool answer with an `isError` result, not a JSON-RPC error (-32603, -32602).
+- **BREAKING (protocol):** a handshake-era client must send `initialize` before `tools/list` or `tools/call`.
+- **BREAKING (protocol):** one input line longer than 16 MiB is refused (-32600), so `json-write` cannot be given more data than that in one call.
+- `tools/list` and `server/discover` now send `ttlMs: 0` and `cacheScope: "private"` (were 300000 and `"public"`).
+- A line that is not JSON is ignored (it used to get an error with a null id).
+- Calls still run one at a time, in the order received.
+
 ## 0.4.2 - 2026-12-15 (allocated by pm-assist; not breaking)
 
 ### Changed

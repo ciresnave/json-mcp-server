@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use clap::Parser;
+use json_mcp_server::json_tools::JsonToolsHandler;
+use mcpant::backend::BackendServer;
 use std::fs::OpenOptions;
-use std::io::{self, BufRead, Write};
+use std::sync::Arc;
 
-mod json_tools;
-mod mcp;
+mod debug_log;
 
-use json_tools::JsonToolsHandler;
-use mcp::{protocol::MCPResponse, server::MCPServer};
+use debug_log::Logged;
 
 #[derive(Parser)]
 #[command(
@@ -20,90 +20,30 @@ struct Args {
     log_level: String,
 }
 
-#[tokio::main]
+// One thread: requests are then run one at a time, in the order they arrive.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let _args = Args::parse();
 
-    // Tracing disabled for MCP compliance - stdout must be clean JSON-RPC only
-    // Use --log-level debug if debugging is needed (will output to stderr)
+    // stdout carries only the protocol; anything else must go to stderr.
+    let server = BackendServer::new(JsonToolsHandler::new())
+        .with_server_info("json-mcp-server", env!("CARGO_PKG_VERSION"));
 
     // Opt-in MCP message tracing: set MCP_DEBUG_LOG to a file path.
-    let mut debug_log = std::env::var_os("MCP_DEBUG_LOG")
+    let log = std::env::var_os("MCP_DEBUG_LOG")
         .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
 
-    // Create the JSON tools handler
-    let json_handler = JsonToolsHandler::new();
-
-    // Create the MCP server
-    let mut server = MCPServer::new(json_handler);
-
-    // Register JSON tools
-    server.register_tools().await?;
-
-    // Start the server loop
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-
-    for line in stdin.lock().lines() {
-        match line {
-            Ok(input) => {
-                if input.trim().is_empty() {
-                    continue;
-                }
-
-                // Log incoming request
-                if let Some(ref mut log) = debug_log {
-                    let timestamp = jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
-                    let _ = writeln!(log, "[{}] INCOMING: {}", timestamp, input);
-                    let _ = log.flush();
-                }
-
-                match server.handle_request(&input).await {
-                    Ok(response) if response.is_empty() => {}
-                    Ok(response) => {
-                        // Log outgoing response
-                        if let Some(ref mut log) = debug_log {
-                            let timestamp =
-                                jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
-                            let _ = writeln!(log, "[{}] OUTGOING: {}", timestamp, response);
-                            let _ = log.flush();
-                        }
-
-                        if let Err(_e) = writeln!(stdout, "{}", response) {
-                            break;
-                        }
-                        if let Err(_e) = stdout.flush() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let error_response =
-                            MCPResponse::error(None, -32603, &format!("Internal error: {}", e));
-                        let response_str = serde_json::to_string(&error_response)?;
-
-                        // Log outgoing error response
-                        if let Some(ref mut log) = debug_log {
-                            let timestamp =
-                                jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
-                            let _ =
-                                writeln!(log, "[{}] ERROR_OUTGOING: {}", timestamp, response_str);
-                            let _ = log.flush();
-                        }
-
-                        if let Err(_e) = writeln!(stdout, "{}", response_str) {
-                            break;
-                        }
-                        if let Err(_e) = stdout.flush() {
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(_e) => {
-                break;
-            }
+    let served = match log {
+        Some(log) => {
+            let log = Arc::new(log);
+            server
+                .serve_io(
+                    Logged::new(tokio::io::stdin(), Arc::clone(&log), "INCOMING"),
+                    Logged::new(tokio::io::stdout(), log, "OUTGOING"),
+                )
+                .await
         }
-    }
-
-    Ok(())
+        None => server.serve_stdio().await,
+    };
+    served.map_err(|e| anyhow::anyhow!("{e}"))
 }

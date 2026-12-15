@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::json_tools::path_stream;
-use crate::mcp::protocol::{Tool, ToolCall, ToolResult};
-use crate::mcp::server::ToolHandler;
-use async_trait::async_trait;
+use crate::json_tools::{definition, with_data};
 use jsonpath_rust::JsonPath;
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use mcpant::backend::{ToolDefinition, ToolReply};
+use serde_json::{Map, Value, json};
 use std::fs;
 
 pub struct JsonQuery;
@@ -15,11 +13,11 @@ impl JsonQuery {
         Self
     }
 
-    fn create_query_tool() -> Tool {
-        Tool {
-            name: "json-query".to_string(),
-            description: "Execute JSONPath queries on JSON files. Supports complex queries with filtering, projection, and various output formats.".to_string(),
-            input_schema: json!({
+    fn create_query_tool() -> ToolDefinition {
+        definition(
+            "json-query",
+            "Execute JSONPath queries on JSON files. Supports complex queries with filtering, projection, and various output formats.",
+            json!({
                 "type": "object",
                 "properties": {
                     "file_path": {
@@ -39,7 +37,7 @@ impl JsonQuery {
                 },
                 "required": ["file_path", "query"]
             }),
-            output_schema: Some(json!({
+            Some(json!({
                 "type": "object",
                 "properties": {
                     "file_path": { "type": "string" },
@@ -50,10 +48,17 @@ impl JsonQuery {
                 },
                 "required": ["file_path", "query", "format", "count", "results"]
             })),
-        }
+        )
     }
 
-    async fn handle_query(&self, args: &HashMap<String, Value>) -> anyhow::Result<ToolResult> {
+    pub(super) fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![Self::create_query_tool()]
+    }
+
+    pub(super) async fn handle_query(
+        &self,
+        args: &Map<String, Value>,
+    ) -> anyhow::Result<ToolReply> {
         let file_path = args.get("file_path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!(
@@ -87,7 +92,7 @@ impl JsonQuery {
                 // Execute JSONPath query
                 match json_value.query(query) {
                     Ok(values) => values.into_iter().cloned().collect::<Vec<Value>>(),
-                    Err(e) => return Ok(ToolResult::error(format!("JSONPath query error: {}", e))),
+                    Err(e) => return Ok(ToolReply::error(format!("JSONPath query error: {}", e))),
                 }
             }
         };
@@ -98,7 +103,7 @@ impl JsonQuery {
             "json" => serde_json::to_string_pretty(&results_value)?,
             "text" => self.format_as_text(&results_value),
             "table" => self.format_as_table(&results_value),
-            _ => return Ok(ToolResult::error(format!("Unknown format: {}", format))),
+            _ => return Ok(ToolReply::error(format!("Unknown format: {}", format))),
         };
 
         let count = results_value.as_array().map_or(0, Vec::len);
@@ -110,7 +115,7 @@ impl JsonQuery {
         });
         // Moved in, not passed to `json!`, which would copy every result.
         structured["results"] = results_value;
-        Ok(ToolResult::success_structured(
+        Ok(with_data(
             format!(
                 "Query results from '{}' using JSONPath '{}':\n\n{}",
                 file_path, query, output
@@ -196,22 +201,5 @@ impl JsonQuery {
 impl Default for JsonQuery {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[async_trait]
-impl ToolHandler for JsonQuery {
-    async fn get_tools(&self) -> anyhow::Result<Vec<Tool>> {
-        Ok(vec![Self::create_query_tool()])
-    }
-
-    async fn call_tool(&self, tool_call: ToolCall) -> anyhow::Result<ToolResult> {
-        match tool_call.name.as_str() {
-            "json-query" => self.handle_query(&tool_call.arguments).await,
-            _ => Ok(ToolResult::error(format!(
-                "Unknown tool: {}",
-                tool_call.name
-            ))),
-        }
     }
 }
