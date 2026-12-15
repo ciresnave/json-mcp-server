@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (**BREAKING**)
+## 0.5.0 - 2026-12-15 (allocated by pm-assist; **BREAKING**)
 
 ### Changed
 - The protocol is now served by [`mcpant`](https://crates.io/crates/mcpant) 0.2.0 (over `rmcp`) in place of this crate's own implementation. The tools, their schemas and their results are unchanged.
