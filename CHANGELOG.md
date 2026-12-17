@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 - 2026-12-17 (allocated by pm-assist; CI only; not breaking)
+
+- CI: the `deny` job's cargo-deny action is repinned to the composite action's fixed defaults (`--all-features`, the Docker action's argument order).
+
 ## 0.5.1 - 2026-12-17 (allocated by pm-assist; not breaking)
 
 - CI: the `deny` job runs cargo-deny from the checksummed release binary of CodeRipper's composite action (no Docker Hub pull).
