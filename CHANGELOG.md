@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 - 2026-12-25 (allocated by pm-assist; dependency updates, dev-dependency only, not breaking)
+
+- Dependencies at their newest releases: `jiff` 1.1.1 and `tokio` 1.55; the `jsonschema` dev-dependency 0.64 to 0.67 (tests only, no change to the shipped API).
+
 ## 0.5.2 - 2026-12-17 (allocated by pm-assist; CI only; not breaking)
 
 - CI: the `deny` job's cargo-deny action is repinned to the composite action's fixed defaults (`--all-features`, the Docker action's argument order).
